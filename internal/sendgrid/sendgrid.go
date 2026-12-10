@@ -3,6 +3,7 @@ package sendgrid
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,15 @@ type content struct {
 	Value string `json:"value"`
 }
 
+// attachment mirrors SendGrid's attachments[] item; Content is base64.
+type attachment struct {
+	Content     string `json:"content"`
+	Type        string `json:"type"`
+	Filename    string `json:"filename"`
+	Disposition string `json:"disposition"`
+	ContentID   string `json:"content_id"`
+}
+
 type personalization struct {
 	To         []address         `json:"to"`
 	CC         []address         `json:"cc"`
@@ -47,6 +57,46 @@ type mailSendRequest struct {
 	CustomArgs       map[string]string `json:"custom_args"`
 	Categories       []string          `json:"categories"`
 	Headers          map[string]string `json:"headers"`
+	Attachments      []attachment      `json:"attachments"`
+}
+
+// decodedAttachment is a validated attachment with its bytes decoded once per request.
+type decodedAttachment struct {
+	attachment
+	data []byte
+}
+
+// decodeAttachments validates attachments the way SendGrid does (content and filename
+// required, disposition inline|attachment, content_id required for inline) and decodes them.
+func decodeAttachments(in []attachment) ([]decodedAttachment, error) {
+	out := make([]decodedAttachment, 0, len(in))
+	for i, a := range in {
+		if a.Content == "" {
+			return nil, fmt.Errorf("attachments[%d].content is required", i)
+		}
+		if a.Filename == "" {
+			return nil, fmt.Errorf("attachments[%d].filename is required", i)
+		}
+		switch a.Disposition {
+		case "":
+			a.Disposition = "attachment"
+		case "attachment", "inline":
+		default:
+			return nil, fmt.Errorf("attachments[%d].disposition must be inline or attachment", i)
+		}
+		if a.Disposition == "inline" && a.ContentID == "" {
+			return nil, fmt.Errorf("attachments[%d].content_id is required when disposition is inline", i)
+		}
+		data, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(a.Content), ""))
+		if err != nil {
+			return nil, fmt.Errorf("attachments[%d].content must be base64 encoded", i)
+		}
+		if a.Type == "" {
+			a.Type = "application/octet-stream"
+		}
+		out = append(out, decodedAttachment{attachment: a, data: data})
+	}
+	return out, nil
 }
 
 // jsonError writes an error response in SendGrid's {"errors":[{"message":"..."}]} shape.
@@ -120,6 +170,12 @@ func CreateMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	attachments, err := decodeAttachments(msg.Attachments)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	username := "sendgrid"
 
 	for _, p := range msg.Personalizations {
@@ -132,7 +188,7 @@ func CreateMessage(w http.ResponseWriter, r *http.Request) {
 			merged[k] = v
 		}
 		for _, to := range p.To {
-			mimeBytes := buildMIME(&msg, &p, to, merged)
+			mimeBytes := buildMIME(&msg, &p, to, merged, attachments)
 			id, err := storage.Store(&mimeBytes, &username)
 			if err != nil {
 				logger.Log().Errorf("[sendgrid] failed to store email for %s: %s", to.Email, err)
@@ -150,7 +206,7 @@ func CreateMessage(w http.ResponseWriter, r *http.Request) {
 // Categories and custom_args are serialised into X-SMTPAPI so the storage layer
 // can attach them to the event webhook; X-Notification-Id is still emitted for
 // backwards compatibility with existing integrations.
-func buildMIME(msg *mailSendRequest, p *personalization, to address, customArgs map[string]string) []byte {
+func buildMIME(msg *mailSendRequest, p *personalization, to address, customArgs map[string]string, attachments []decodedAttachment) []byte {
 	var buf bytes.Buffer
 
 	fromStr, _ := mailadapter.FormatAddress(msg.From.Email, msg.From.Name)
@@ -187,21 +243,63 @@ func buildMIME(msg *mailSendRequest, p *personalization, to address, customArgs 
 		fmt.Fprintf(&buf, "%s: %s\r\n", mailevents.SMTPAPIHeader, smtpAPI)
 	}
 
-	switch len(msg.Content) {
-	case 0:
-		fmt.Fprintf(&buf, "Content-Type: text/plain; charset=UTF-8\r\n\r\n\r\n")
-	case 1:
-		fmt.Fprintf(&buf, "Content-Type: %s; charset=UTF-8\r\n\r\n%s\r\n", msg.Content[0].Type, msg.Content[0].Value)
-	default:
-		boundary := "MP" + shortuuid.New()
-		fmt.Fprintf(&buf, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", boundary)
-		for _, c := range msg.Content {
-			fmt.Fprintf(&buf, "--%s\r\n", boundary)
-			fmt.Fprintf(&buf, "Content-Type: %s; charset=UTF-8\r\n\r\n", c.Type)
-			fmt.Fprintf(&buf, "%s\r\n", c.Value)
-		}
-		fmt.Fprintf(&buf, "--%s--\r\n", boundary)
+	if len(attachments) == 0 {
+		writeBody(&buf, msg.Content)
+		return buf.Bytes()
 	}
 
+	// With attachments the body becomes the first part of a multipart/mixed message,
+	// the same shape an SMTP client sends, so storage extracts them as it does for SMTP.
+	mixed := "MP" + shortuuid.New()
+	fmt.Fprintf(&buf, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", mixed)
+	fmt.Fprintf(&buf, "--%s\r\n", mixed)
+	writeBody(&buf, msg.Content)
+	for _, a := range attachments {
+		fmt.Fprintf(&buf, "--%s\r\n", mixed)
+		writeAttachment(&buf, a)
+	}
+	fmt.Fprintf(&buf, "--%s--\r\n", mixed)
+
 	return buf.Bytes()
+}
+
+// writeAttachment writes one base64 MIME part, wrapped at 76 characters per RFC 2045.
+func writeAttachment(buf *bytes.Buffer, a decodedAttachment) {
+	mediaType, params, err := mime.ParseMediaType(a.Type)
+	if err != nil {
+		mediaType, params = "application/octet-stream", map[string]string{}
+	}
+	params["name"] = a.Filename
+	fmt.Fprintf(buf, "Content-Type: %s\r\n", mime.FormatMediaType(mediaType, params))
+	fmt.Fprintf(buf, "Content-Disposition: %s\r\n", mime.FormatMediaType(a.Disposition, map[string]string{"filename": a.Filename}))
+	if a.ContentID != "" {
+		fmt.Fprintf(buf, "Content-ID: <%s>\r\n", mailadapter.SanitizeHeaderValue(strings.Trim(a.ContentID, "<>")))
+	}
+	fmt.Fprintf(buf, "Content-Transfer-Encoding: base64\r\n\r\n")
+	encoded := base64.StdEncoding.EncodeToString(a.data)
+	for len(encoded) > 76 {
+		fmt.Fprintf(buf, "%s\r\n", encoded[:76])
+		encoded = encoded[76:]
+	}
+	fmt.Fprintf(buf, "%s\r\n", encoded)
+}
+
+// writeBody writes the body's Content-Type header and content: plain text, a single
+// part, or multipart/alternative for several content entries.
+func writeBody(buf *bytes.Buffer, contents []content) {
+	switch len(contents) {
+	case 0:
+		fmt.Fprintf(buf, "Content-Type: text/plain; charset=UTF-8\r\n\r\n\r\n")
+	case 1:
+		fmt.Fprintf(buf, "Content-Type: %s; charset=UTF-8\r\n\r\n%s\r\n", contents[0].Type, contents[0].Value)
+	default:
+		boundary := "MP" + shortuuid.New()
+		fmt.Fprintf(buf, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", boundary)
+		for _, c := range contents {
+			fmt.Fprintf(buf, "--%s\r\n", boundary)
+			fmt.Fprintf(buf, "Content-Type: %s; charset=UTF-8\r\n\r\n", c.Type)
+			fmt.Fprintf(buf, "%s\r\n", c.Value)
+		}
+		fmt.Fprintf(buf, "--%s--\r\n", boundary)
+	}
 }

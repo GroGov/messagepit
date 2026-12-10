@@ -142,7 +142,9 @@ Authorization: Bearer <MP_SENDGRID_API_KEY>
 Content-Type: application/json
 ```
 
-Point your application's SendGrid SDK at the stub by setting the API base URL to `http://localhost:8100`. The endpoint accepts the standard SendGrid v3 JSON payload (`personalizations`, `from`, `subject`, `content`, `custom_args`) and stores each message in the MessagePit mailbox. Authentication is skipped when `MP_SENDGRID_API_KEY` is empty.
+Point your application's SendGrid SDK at the stub by setting the API base URL to `http://localhost:8100`. The endpoint accepts the standard SendGrid v3 JSON payload (`personalizations`, `from`, `subject`, `content`, `custom_args`, `attachments`) and stores each message in the MessagePit mailbox. Authentication is skipped when `MP_SENDGRID_API_KEY` is empty.
+
+`attachments` follow the SendGrid shape — base64 `content` and `filename` are required, `type` defaults to `application/octet-stream`, and `disposition` is `attachment` (default) or `inline` with a `content_id`. They are stored exactly as SMTP attachments are, so the web UI and API list them with their size and MD5/SHA1/SHA256 checksums and serve their bytes. An invalid attachment returns `400` and nothing is stored.
 
 The SendGrid server defaults to `127.0.0.1:8100` (loopback only). Set `MP_SENDGRID_BIND_ADDR=0.0.0.0:8100` to expose it on all interfaces (e.g. inside Docker). Pass `--sendgrid ""` to disable it entirely (an empty `MP_SENDGRID_BIND_ADDR` is ignored).
 
