@@ -1,6 +1,10 @@
 package sendgrid
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"mime"
 	"mime/multipart"
@@ -635,5 +639,131 @@ func TestCreateMessage_CustomArgHeaderInjection_Sanitized(t *testing.T) {
 	raw := storedRaw(t)
 	if strings.Contains(raw, "\nX-Injected:") || strings.Contains(raw, "\nX-Also-Injected:") {
 		t.Errorf("custom_args must not be able to inject headers:\n%s", raw)
+	}
+}
+
+func storedMessage(t *testing.T) *storage.Message {
+	t.Helper()
+	msgs := listMessages(t)
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 stored message, got %d", len(msgs))
+	}
+	msg, err := storage.GetMessage(msgs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func TestCreateMessage_Attachment_StoredWithChecksum(t *testing.T) {
+	setup()
+	defer storage.Close()
+
+	pdf := []byte("%PDF-1.4\n% receipt\n" + strings.Repeat("x", 200))
+	payload := validPayload(t, map[string]any{
+		"content": []map[string]string{{"type": "text/html", "value": "<p>Receipt attached</p>"}},
+		"attachments": []map[string]string{{
+			"content": base64.StdEncoding.EncodeToString(pdf), "filename": "receipt-C-1.pdf",
+			"type": "application/pdf", "disposition": "attachment",
+		}},
+	})
+	if rr := makeRequest(t, payload, ""); rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	msg := storedMessage(t)
+	if len(msg.Attachments) != 1 {
+		t.Fatalf("expected 1 attachment, got %d", len(msg.Attachments))
+	}
+	a := msg.Attachments[0]
+	sum := sha256.Sum256(pdf)
+	if a.FileName != "receipt-C-1.pdf" || a.ContentType != "application/pdf" || a.Size != uint64(len(pdf)) {
+		t.Errorf("unexpected attachment metadata: %+v", a)
+	}
+	if a.Checksums.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Errorf("SHA256 mismatch: got %s", a.Checksums.SHA256)
+	}
+	part, err := storage.GetAttachmentPart(msg.ID, a.PartID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(part.Content, pdf) {
+		t.Error("attachment bytes differ from what was sent")
+	}
+	if !strings.Contains(msg.HTML, "Receipt attached") {
+		t.Errorf("HTML body lost alongside the attachment: %q", msg.HTML)
+	}
+}
+
+func TestCreateMessage_MultipleAttachmentsWithAlternativeBody(t *testing.T) {
+	setup()
+	defer storage.Close()
+
+	payload := validPayload(t, map[string]any{
+		"content": []map[string]string{
+			{"type": "text/plain", "value": "plain text"},
+			{"type": "text/html", "value": "<p>html</p>"},
+		},
+		"attachments": []map[string]string{
+			{"content": base64.StdEncoding.EncodeToString([]byte("one")), "filename": "one.txt", "type": "text/plain"},
+			{"content": base64.StdEncoding.EncodeToString([]byte("two")), "filename": "two report.csv", "type": "text/csv"},
+		},
+	})
+	if rr := makeRequest(t, payload, ""); rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	msg := storedMessage(t)
+	if len(msg.Attachments) != 2 || msg.Attachments[0].FileName != "one.txt" || msg.Attachments[1].FileName != "two report.csv" {
+		t.Fatalf("unexpected attachments: %+v", msg.Attachments)
+	}
+	if !strings.Contains(msg.Text, "plain text") || !strings.Contains(msg.HTML, "<p>html</p>") {
+		t.Errorf("alternative bodies lost: text=%q html=%q", msg.Text, msg.HTML)
+	}
+}
+
+func TestCreateMessage_InlineAttachment_KeepsContentID(t *testing.T) {
+	setup()
+	defer storage.Close()
+
+	payload := validPayload(t, map[string]any{
+		"content": []map[string]string{{"type": "text/html", "value": `<img src="cid:logo">`}},
+		"attachments": []map[string]string{{
+			"content": base64.StdEncoding.EncodeToString([]byte("\x89PNG fake")), "filename": "logo.png",
+			"type": "image/png", "disposition": "inline", "content_id": "logo",
+		}},
+	})
+	if rr := makeRequest(t, payload, ""); rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	msg := storedMessage(t)
+	if len(msg.Inline) != 1 || msg.Inline[0].ContentID != "logo" {
+		t.Fatalf("expected one inline part with Content-ID logo, got inline=%+v attachments=%+v", msg.Inline, msg.Attachments)
+	}
+}
+
+func TestCreateMessage_InvalidAttachments_Return400(t *testing.T) {
+	cases := map[string]map[string]string{
+		"missing content":    {"filename": "a.pdf"},
+		"missing filename":   {"content": "YQ=="},
+		"bad base64":         {"content": "not base64!", "filename": "a.pdf"},
+		"bad disposition":    {"content": "YQ==", "filename": "a.pdf", "disposition": "download"},
+		"inline without cid": {"content": "YQ==", "filename": "a.png", "disposition": "inline"},
+	}
+	for name, a := range cases {
+		t.Run(name, func(t *testing.T) {
+			setup()
+			defer storage.Close()
+
+			rr := makeRequest(t, validPayload(t, map[string]any{"attachments": []map[string]string{a}}), "")
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", rr.Code, rr.Body.String())
+			}
+			assertJSONError(t, rr)
+			if n := len(listMessages(t)); n != 0 {
+				t.Errorf("rejected request must store nothing, stored %d", n)
+			}
+		})
 	}
 }
